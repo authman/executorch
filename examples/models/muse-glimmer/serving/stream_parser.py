@@ -349,4 +349,6 @@ class MuseGlimmerToolReasoningParser:
         if self._finished:
             return []
         self._finished = True
-        return list(self._parser.feed(self._pending)) + list(self._parser.finish())
+        # Only emit a safe prefix here. Buffered finalization has the stop
+        # reason and can distinguish a cutoff header from literal EOF text.
+        return list(self._parser.feed(self._pending))

@@ -23,9 +23,9 @@ from executorch.examples.llm_server.python.tool_parsers.types import (
 from ..framing import (
     _masked_text,
     FenceTracker,
+    pending_recipient_header,
     recipient_headers,
     RESERVED_RECIPIENTS,
-    unfinished_tool_header,
     wire_tool_name,
 )
 from .schema import ToolOutputBudget, ToolOutputError, ToolSchema
@@ -54,7 +54,6 @@ class _Invocation:
 
 class _Syntax:
     def __init__(self, text):
-        self.pending_header = None
         self.invocations = {}
         self.markers = []
         self.wrapper_ends = {}
@@ -129,12 +128,12 @@ class _Syntax:
 
     def mark_cutoff(self):
         text = self.text
-        if self.parameters and self.parameters[-1][1] == len(text):
-            return  # Unterminated parameter values cannot start another header.
-        self.pending_header = unfinished_tool_header(text)
+        pending = pending_recipient_header(text, self.parameters)
+        if pending is not None:
+            return pending
         # An EOF marker represents an empty body only if the framing scan
         # confirms an adjacent recipient header outside quoted text.
-        if self.pending_header is not None or text.rstrip().endswith("<|message|>"):
+        if text.rstrip().endswith("<|message|>"):
             self.markers.append(len(text))
             return
         start = text.rfind("<")
@@ -156,7 +155,7 @@ class _Syntax:
 def _tool_blocks(text, syntax=None):
     syntax = syntax if syntax is not None else _Syntax(text)
     visible = _masked_text(text, syntax.parameters)
-    headers = iter(recipient_headers(visible, trailing=syntax.pending_header))
+    headers = iter(recipient_headers(visible))
     following = next(headers, None)
     header = None
     offset = scanned = 0
@@ -229,6 +228,12 @@ class IncompleteToolOutputError(ToolOutputError):
     pass
 
 
+@dataclass
+class AtemParseResult(ParseResult):
+    # Original source offset, shared by visible and reasoning extraction.
+    pending_header_start: int | None = None
+
+
 class AtemToolCallDetector:
     """Parse one request's Muse Glimmer ATEM tool calls."""
 
@@ -243,15 +248,14 @@ class AtemToolCallDetector:
 
     def detect_and_parse(
         self, text: str, tools: dict, *, finish_reason=None, truncated=False
-    ) -> ParseResult:
+    ) -> AtemParseResult:
         normal, calls = [], []
         offset = 0
         incomplete = False
         budget = ToolOutputBudget()
         cutoff = finish_reason == "length" or truncated
         syntax = _Syntax(text)
-        if cutoff:
-            syntax.mark_cutoff()
+        pending = syntax.mark_cutoff() if cutoff else None
         invocations = iter(syntax.invocations.values())
         invocation = next(invocations, None)
         try:
@@ -281,9 +285,15 @@ class AtemToolCallDetector:
             incomplete = True
         except (ValueError, RecursionError) as error:
             raise ToolOutputError("Malformed ATEM tool call") from error
-        normal.append(text[offset:])
-        return ParseResult(
-            normal_text="".join(normal).strip() if calls or incomplete else text,
+        if pending is not None and pending.withhold_calls:
+            calls = []
+            incomplete = True
+        end = pending.start if pending is not None else None
+        normal.append(text[offset:end])
+        normal_text = "".join(normal)
+        return AtemParseResult(
+            pending_header_start=end,
+            normal_text=normal_text.strip() if calls or incomplete else normal_text,
             calls=calls,
             incomplete=incomplete,
         )
