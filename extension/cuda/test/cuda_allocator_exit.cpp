@@ -20,6 +20,9 @@ executorch::runtime::DeviceAllocator* allocator = nullptr;
 int frees = 0;
 int trims = 0;
 int granted_peers = 0;
+int current_device = 0;
+cudaError_t last_error = cudaSuccess;
+constexpr size_t kDeviceMemory = size_t{5} << 30;
 const auto fake_pool = reinterpret_cast<cudaMemPool_t>(storage + 256);
 
 void fail(const char* message) {
@@ -37,8 +40,8 @@ void free_at_exit() {
     fail("late deallocation did not free the original block");
   }
   CudaAllocator::release_cached_memory(-1);
-  if (trims != 1) {
-    fail("late trim did not reach the pool");
+  if (trims != 3) {
+    fail("late trim did not reach every pool");
   }
 }
 } // namespace
@@ -46,7 +49,7 @@ void free_at_exit() {
 // Stand-ins keep the test independent of GPU packing and driver teardown order.
 extern "C" {
 cudaError_t cudaGetDevice(int* device) {
-  *device = 0;
+  *device = current_device;
   return cudaSuccess;
 }
 
@@ -55,8 +58,8 @@ cudaError_t cudaGetDeviceCount(int* count) {
   return cudaSuccess;
 }
 
-cudaError_t cudaDeviceCanAccessPeer(int* can_access, int, int) {
-  *can_access = 1;
+cudaError_t cudaDeviceCanAccessPeer(int* can_access, int, int owner) {
+  *can_access = owner == 0;
   return cudaSuccess;
 }
 
@@ -73,7 +76,27 @@ cudaError_t cudaFree(void* ptr) {
   return cudaSuccess;
 }
 
-cudaError_t cudaMemPoolCreate(cudaMemPool_t* pool, const cudaMemPoolProps*) {
+// Device 0 is an integrated GPU, device 1 is not, and the query of device 2
+// fails.
+cudaError_t cudaGetDeviceProperties(cudaDeviceProp* properties, int device) {
+  properties->integrated = device != 1;
+  properties->totalGlobalMem = kDeviceMemory;
+  last_error = device == 2 ? cudaErrorInvalidDevice : cudaSuccess;
+  return last_error;
+}
+
+cudaError_t cudaGetLastError() {
+  const cudaError_t error = last_error;
+  last_error = cudaSuccess;
+  return error;
+}
+
+cudaError_t cudaMemPoolCreate(
+    cudaMemPool_t* pool,
+    const cudaMemPoolProps* props) {
+  if (props->maxSize != (props->location.id == 0 ? kDeviceMemory : 0)) {
+    fail("the new pool has the wrong maximum size");
+  }
   *pool = fake_pool;
   return cudaSuccess;
 }
@@ -147,5 +170,16 @@ int main() {
     fail("the new pool did not grant the peer device access");
   }
   CudaAllocator::deallocate_async(pooled.get(), -1, nullptr);
+
+  // Only the pool of device 0 gets an explicit maximum size.
+  for (int device : {1, 2}) {
+    current_device = device;
+    if (!CudaAllocator::allocate_async(1024, -1, nullptr).ok()) {
+      fail("allocate_async did not create the pool of another device");
+    }
+  }
+  if (last_error != cudaSuccess) {
+    fail("the failed device query left its error behind");
+  }
   return 0;
 }
