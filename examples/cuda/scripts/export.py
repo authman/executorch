@@ -58,6 +58,10 @@ def parse_args() -> argparse.Namespace:
         help="Explicitly enable or disable PTX in the exported CUDA AOTI library",
     )
     parser.add_argument(
+        "--min_glibc_version",
+        help="Oldest glibc to support, e.g. 2.34; fail if the program needs a newer one",
+    )
+    parser.add_argument(
         "--seed",
         type=int,
         help="Seed model initialization and example input generation",
@@ -133,6 +137,10 @@ def main():
     if args.cuda_include_ptx is not None:
         compile_specs.append(
             CompileSpec("cuda_include_ptx", args.cuda_include_ptx.encode())
+        )
+    if args.min_glibc_version is not None:
+        compile_specs.append(
+            CompileSpec("min_glibc_version", args.min_glibc_version.encode())
         )
     partitioner = CudaPartitioner(compile_specs)
 
