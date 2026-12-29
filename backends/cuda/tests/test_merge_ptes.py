@@ -8,7 +8,7 @@ import hashlib
 import io
 import tempfile
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from typing import Sequence
 from unittest.mock import patch
@@ -21,10 +21,13 @@ from executorch.backends.cuda.cuda_weight_collector import (
     encode_cuda_aoti_metadata,
 )
 from executorch.backends.cuda.merge_ptes import (
+    _glibc_versions_by_target,
     CudaPteInput,
+    CudaPteProvenance,
     main as merge_main,
     merge_cuda_pte_files,
 )
+from executorch.backends.cuda.tests.glibc_test_utils import library_needing
 from executorch.exir._serialize._named_data_store import NamedDataStore
 from executorch.exir._serialize._program import (
     deserialize_pte_binary,
@@ -246,6 +249,92 @@ class TestMergeCudaPtes(unittest.TestCase):
             self.assertEqual(
                 {spec.key for spec in delegate.compile_specs}, {"method_name"}
             )
+
+    def _write_libraries(
+        self, root: Path, *libraries: tuple[int, str, str | None]
+    ) -> list[CudaPteInput]:
+        """An artifact per (target SM, glibc its library needs, compile spec)."""
+        inputs = []
+        for target_sm, needed, minimum in libraries:
+            directory = root / f"sm{target_sm}"
+            directory.mkdir()
+            specs = [("min_glibc_version", minimum.encode())] if minimum else []
+            inputs.append(
+                self._write_artifact(
+                    directory,
+                    target_sm,
+                    library_needing({"libc.so.6": ["GLIBC_2.17", f"GLIBC_{needed}"]}),
+                    b"weight",
+                    extra_specs=specs,
+                )
+            )
+        return inputs
+
+    def test_supports_the_oldest_glibc_an_input_asked_for(self) -> None:
+        def min_versions(pte):
+            delegate = pte.program.execution_plan[0].delegates[0]
+            return [
+                spec.value
+                for spec in delegate.compile_specs
+                if spec.key == "min_glibc_version"
+            ]
+
+        with tempfile.TemporaryDirectory() as temporary:
+            sm80, sm90, sm120, fallback = self._write_libraries(
+                Path(temporary),
+                (80, "2.34", "2.34"),
+                (90, "2.28", "2.38"),
+                (120, "2.38", None),
+                (75, "2.35", None),
+            )
+            merged = merge_cuda_pte_files([sm80, sm90])
+            self.assertEqual(
+                min_versions(deserialize_pte_binary(bytes(merged))), [b"2.34"]
+            )
+
+            # A merge of the output keeps it too.
+            merged_path = Path(temporary) / "merged.pte"
+            merged_path.write_bytes(bytes(merged))
+            sm80_90 = CudaPteInput(merged_path, sm80.ptd_path)
+            with self.assertRaisesRegex(
+                ValueError,
+                r"support glibc 2\.34, but sm120 needs glibc 2\.38 \(.*sm120/model\.pte\)\.",
+            ):
+                merge_cuda_pte_files([sm80_90, sm120])
+            with self.assertRaisesRegex(
+                ValueError, r"but compute_75 \(source sm75\) needs glibc 2\.35 \("
+            ):
+                merge_cuda_pte_files([sm80_90], fallback)
+
+            merged = merge_cuda_pte_files([sm80_90, sm120], min_glibc_version=(2, 38))
+            self.assertEqual(
+                min_versions(deserialize_pte_binary(bytes(merged))), [b"2.38"]
+            )
+            merged = merge_cuda_pte_files([sm120], fallback)
+            self.assertEqual(min_versions(deserialize_pte_binary(bytes(merged))), [])
+
+    def test_glibc_version_covers_every_library_of_a_target(self) -> None:
+        def versions(*needed):
+            return _glibc_versions_by_target(
+                CudaPteProvenance(
+                    ("forward", i), "cubin", 80, 0, Path("a.pte"), version
+                )
+                for i, version in enumerate(needed)
+            )
+
+        target = ("sm80", Path("a.pte"))
+        self.assertEqual(versions((2, 17), (2, 38), (2, 34)), {target: (2, 38)})
+        self.assertEqual(versions((2, 17), None, (2, 34)), {target: None})
+
+    def test_rejects_library_without_glibc_version(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (sm80,) = self._write_libraries(root, (80, "2.34", None))
+            (root / "other").mkdir()
+            other = self._write_artifact(root / "other", 120, b"not ELF", b"weight")
+            merge_cuda_pte_files([sm80, other])
+            with self.assertRaisesRegex(ValueError, "sm120 names no glibc version"):
+                merge_cuda_pte_files([sm80, other], min_glibc_version=(2, 34))
 
     def test_uses_ptx_only_from_explicit_fallback(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
@@ -746,6 +835,40 @@ class TestMergeCudaPtes(unittest.TestCase):
                 f"{fallback.pte_path} [fallback]",
                 report,
             )
+
+    def test_cli_checks_glibc_version(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            argv = ["merge_ptes"]
+            for source in self._write_libraries(
+                root, (80, "2.34", None), (120, "2.38", None)
+            ):
+                argv += ["--input-pte", str(source.pte_path)]
+                argv += ["--input-ptd", str(source.ptd_path)]
+            output_pte = root / "merged.pte"
+            argv += ["--output-pte", str(output_pte)]
+            argv += ["--output-ptd", str(root / "merged.ptd")]
+            argv += ["--min-glibc-version"]
+
+            with patch("sys.argv", [*argv, "2.34"]), self.assertRaisesRegex(
+                ValueError, r"support glibc 2\.34, but sm120 needs glibc 2\.38"
+            ):
+                merge_main()
+            self.assertFalse(output_pte.exists())
+
+            with patch("sys.argv", [*argv, "2.x"]), redirect_stderr(
+                io.StringIO()
+            ) as stderr, self.assertRaises(SystemExit):
+                merge_main()
+            self.assertIn("Invalid glibc version '2.x'", stderr.getvalue())
+
+            with patch("sys.argv", [*argv, "2.38"]), redirect_stdout(
+                io.StringIO()
+            ) as stdout:
+                merge_main()
+            self.assertTrue(output_pte.is_file())
+            self.assertIn("sm80 needs glibc 2.34 or newer", stdout.getvalue())
+            self.assertIn("sm120 needs glibc 2.38 or newer", stdout.getvalue())
 
 
 if __name__ == "__main__":

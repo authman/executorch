@@ -24,6 +24,13 @@ from executorch.backends.cuda.cuda_weight_collector import (
     encode_cuda_aoti_metadata,
 )
 from executorch.backends.cuda.passes.lower_offgraph_kv import OFFGRAPH_KV_FQN_PREFIX
+from executorch.backends.cuda.utils.glibc_version import (
+    format_glibc_version,
+    GlibcVersion,
+    MIN_GLIBC_VERSION_COMPILE_SPEC,
+    parse_glibc_version,
+    required_glibc_version,
+)
 from executorch.exir._serialize._cord import Cord
 from executorch.exir._serialize._named_data_store import (
     NamedDataStore,
@@ -34,6 +41,7 @@ from executorch.exir._serialize._program import (
     PTEFile,
     serialize_pte_binary,
 )
+from executorch.exir.backend.compile_spec_schema import CompileSpec
 from executorch.exir.schema import (
     BackendDelegateDataReference,
     BackendDelegateInlineData,
@@ -64,6 +72,7 @@ class CudaPteProvenance:
     target_sm: int
     ptx_compute: int
     source_pte: Path
+    glibc_version: Optional[GlibcVersion] = None
 
 
 @dataclass(frozen=True)
@@ -220,6 +229,7 @@ _EXPORT_ONLY_SPEC_KEYS = (
     "helion_attention_mode",
     "helion_attention_strict",
     "helion_q4_zpf16_a8_kernel_mode",
+    MIN_GLIBC_VERSION_COMPILE_SPEC,
 )
 
 
@@ -486,6 +496,7 @@ def _merge_delegate_variants(
                     target_sm=variant.target_sm,
                     ptx_compute=0,
                     source_pte=artifact.source.pte_path,
+                    glibc_version=required_glibc_version(so_data),
                 )
             )
 
@@ -518,6 +529,7 @@ def _merge_delegate_variants(
             target_sm=fallback.target_sm,
             ptx_compute=fallback.ptx_compute,
             source_pte=fallback_source.source.pte_path,
+            glibc_version=required_glibc_version(so_data),
         )
     )
     return variants
@@ -545,7 +557,73 @@ def _load_merge_artifacts(
     return regular_artifacts, fallback_artifact, reference_identities
 
 
-def _prepare_merged_output(reference: _Artifact) -> Tuple[Program, NamedDataStore]:
+def _inputs_min_glibc_version(
+    artifacts: Iterable[_Artifact],
+) -> Optional[GlibcVersion]:
+    """The oldest glibc any input was exported to support."""
+    versions = [
+        parse_glibc_version(spec.value.decode("utf-8"))
+        for artifact in artifacts
+        for plan in artifact.pte.program.execution_plan
+        for delegate in plan.delegates
+        if delegate.id == CUDA_BACKEND_ID
+        for spec in delegate.compile_specs
+        if spec.key == MIN_GLIBC_VERSION_COMPILE_SPEC
+    ]
+    return min(versions, default=None)
+
+
+def _target_name(entry: CudaPteProvenance) -> str:
+    if entry.kind == "cubin":
+        return f"sm{entry.target_sm}"
+    return f"compute_{entry.ptx_compute} (source sm{entry.target_sm})"
+
+
+def _glibc_versions_by_target(
+    provenance: Iterable[CudaPteProvenance],
+) -> Dict[Tuple[str, Path], Optional[GlibcVersion]]:
+    """The oldest glibc that can load every library of each target, or None if one
+    names no glibc version."""
+    versions: Dict[Tuple[str, Path], Optional[GlibcVersion]] = {}
+    for entry in provenance:
+        key = (_target_name(entry), entry.source_pte)
+        version = entry.glibc_version
+        if version is not None and key in versions:
+            previous = versions[key]
+            version = None if previous is None else max(previous, version)
+        versions[key] = version
+    return versions
+
+
+def _check_glibc_versions(
+    provenance: Iterable[CudaPteProvenance], min_glibc_version: GlibcVersion
+) -> None:
+    refused = [
+        f"{target} "
+        + (
+            "names no glibc version"
+            if version is None
+            else f"needs glibc {format_glibc_version(version)}"
+        )
+        + f" ({source_pte})"
+        for (target, source_pte), version in _glibc_versions_by_target(
+            provenance
+        ).items()
+        if version is None or version > min_glibc_version
+    ]
+    if refused:
+        minimum = format_glibc_version(min_glibc_version)
+        raise ValueError(
+            f"The merged program must support glibc {minimum}, but "
+            f"{'; '.join(refused)}. Export again with CXX set to a compiler whose "
+            f"sysroot has glibc {minimum} or older, or merge with a newer "
+            "min_glibc_version."
+        )
+
+
+def _prepare_merged_output(
+    reference: _Artifact, min_glibc_version: Optional[GlibcVersion]
+) -> Tuple[Program, NamedDataStore]:
     merged_program = copy.deepcopy(reference.pte.program)
     for plan in merged_program.execution_plan:
         for delegate in plan.delegates:
@@ -555,6 +633,14 @@ def _prepare_merged_output(reference: _Artifact) -> Tuple[Program, NamedDataStor
                     for spec in delegate.compile_specs
                     if spec.key not in _EXPORT_ONLY_SPEC_KEYS
                 ]
+                if min_glibc_version is not None:
+                    # A later merge of this output must keep the promise too.
+                    delegate.compile_specs.append(
+                        CompileSpec(
+                            MIN_GLIBC_VERSION_COMPILE_SPEC,
+                            format_glibc_version(min_glibc_version).encode("utf-8"),
+                        )
+                    )
 
     merged_store = NamedDataStore()
     if reference.pte.named_data is not None:
@@ -581,9 +667,14 @@ def _prepare_merged_output(reference: _Artifact) -> Tuple[Program, NamedDataStor
 
 
 def merge_cuda_pte_files_with_provenance(
-    inputs: Sequence[CudaPteInput], fallback: Optional[CudaPteInput] = None
+    inputs: Sequence[CudaPteInput],
+    fallback: Optional[CudaPteInput] = None,
+    min_glibc_version: Optional[GlibcVersion] = None,
 ) -> CudaPteMergeResult:
-    """Merge CUDA variants and an optional PTX-capable fallback source."""
+    """Merge CUDA variants and an optional PTX-capable fallback source.
+
+    Every library must load on ``min_glibc_version``, by default the oldest one
+    that an input's compile spec of that name asks for."""
     if torch.version.hip is not None:
         raise RuntimeError(
             "CUDA PTE merging supports only NVIDIA CUDA and is not supported on ROCm"
@@ -596,7 +687,13 @@ def merge_cuda_pte_files_with_provenance(
         inputs, fallback
     )
     reference = regular_artifacts[0]
-    merged_program, merged_store = _prepare_merged_output(reference)
+    if min_glibc_version is None:
+        min_glibc_version = _inputs_min_glibc_version(
+            regular_artifacts
+            if fallback_artifact is None
+            else [*regular_artifacts, fallback_artifact]
+        )
+    merged_program, merged_store = _prepare_merged_output(reference, min_glibc_version)
 
     regular_delegates = [
         {delegate.identity: delegate.metadata for delegate in artifact.delegates}
@@ -648,6 +745,8 @@ def merge_cuda_pte_files_with_provenance(
             BackendDelegateInlineData(data=merged_payload)
         )
 
+    if min_glibc_version is not None:
+        _check_glibc_versions(provenance, min_glibc_version)
     _compact_delegate_data(merged_program)
     return CudaPteMergeResult(
         pte=serialize_pte_binary(
@@ -663,9 +762,19 @@ def merge_cuda_pte_files_with_provenance(
 
 
 def merge_cuda_pte_files(
-    inputs: Sequence[CudaPteInput], fallback: Optional[CudaPteInput] = None
+    inputs: Sequence[CudaPteInput],
+    fallback: Optional[CudaPteInput] = None,
+    min_glibc_version: Optional[GlibcVersion] = None,
 ) -> Cord:
-    return merge_cuda_pte_files_with_provenance(inputs, fallback).pte
+    return merge_cuda_pte_files_with_provenance(inputs, fallback, min_glibc_version).pte
+
+
+def _glibc_version_argument(text: str) -> GlibcVersion:
+    try:
+        return parse_glibc_version(text)
+    except ValueError as error:
+        # argparse hides the message of any other error.
+        raise argparse.ArgumentTypeError(str(error)) from error
 
 
 def _parse_args() -> argparse.Namespace:
@@ -702,6 +811,15 @@ def _parse_args() -> argparse.Namespace:
         type=Path,
         help="PTD paired with --fallback-pte",
     )
+    parser.add_argument(
+        "--min-glibc-version",
+        type=_glibc_version_argument,
+        help=(
+            "Oldest glibc the output must support, for example 2.34; refuse to merge "
+            "a library that needs a newer one. Defaults to the oldest "
+            "min_glibc_version the inputs were exported with, if any"
+        ),
+    )
     parser.add_argument("--output-pte", required=True, type=Path)
     parser.add_argument("--output-ptd", type=Path)
     return parser.parse_args()
@@ -731,7 +849,9 @@ def main() -> None:
         if args.fallback_pte is not None
         else None
     )
-    result = merge_cuda_pte_files_with_provenance(sources, fallback)
+    result = merge_cuda_pte_files_with_provenance(
+        sources, fallback, args.min_glibc_version
+    )
     args.output_pte.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.NamedTemporaryFile(
         dir=args.output_pte.parent, prefix=f".{args.output_pte.name}.", delete=False
@@ -751,13 +871,14 @@ def main() -> None:
     print("delegate\tkind\ttarget\tsource PTE")
     for entry in result.provenance:
         delegate = f"{entry.delegate[0]}[{entry.delegate[1]}]"
-        if entry.kind == "cubin":
-            target = f"sm{entry.target_sm}"
-            source = str(entry.source_pte)
-        else:
-            target = f"compute_{entry.ptx_compute} (source sm{entry.target_sm})"
-            source = f"{entry.source_pte} [fallback]"
-        print(f"{delegate}\t{entry.kind}\t{target}\t{source}")
+        source = str(entry.source_pte)
+        if entry.kind != "cubin":
+            source += " [fallback]"
+        print(f"{delegate}\t{entry.kind}\t{_target_name(entry)}\t{source}")
+    glibc_versions = _glibc_versions_by_target(result.provenance)
+    for (target, _), version in glibc_versions.items():
+        if version is not None:
+            print(f"{target} needs glibc {format_glibc_version(version)} or newer")
 
 
 if __name__ == "__main__":
